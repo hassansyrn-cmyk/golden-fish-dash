@@ -434,6 +434,21 @@ function environmentForScore(score: number): EnvironmentTheme {
 }
 
 let waterTexture: HTMLImageElement | null = null;
+
+// Adaptive quality: when a device cannot hold a smooth frame rate, the game hook
+// switches this on. Canvas shadowBlur is the most expensive 2D effect on mobile
+// GPUs, so low quality turns glows off and skips the full-screen texture blend.
+let lowQualityRendering = false;
+let glowScale = 1;
+
+export function setLowQualityRendering(enabled: boolean) {
+  lowQualityRendering = enabled;
+  glowScale = enabled ? 0 : 1;
+}
+
+export function isLowQualityRendering() {
+  return lowQualityRendering;
+}
 let heartDropImage: HTMLImageElement | null = null;
 const playerFishSpriteSheetCache = new Map<SkinId, HTMLImageElement>();
 const bossVideoCache = new Map<BossId, HTMLVideoElement>();
@@ -500,14 +515,6 @@ function minionArtFor(bossId: BossId, kind: BossSummonKind, summonIndex: number,
   const round = Math.floor(summonIndex / Math.max(1, patternLength));
   return choice[round % choice.length];
 }
-
-interface BossVideoFrame {
-  canvas: HTMLCanvasElement;
-  context: CanvasRenderingContext2D;
-  lastTime: number;
-}
-
-const bossVideoFrameCache = new Map<BossId, BossVideoFrame>();
 
 function getHeartDropImage() {
   if (typeof Image === 'undefined') return null;
@@ -610,11 +617,136 @@ function stopBossVideo(config: BossConfig) {
   video.currentTime = 0;
 }
 
-function getBossVideoFrame(config: BossConfig, video: HTMLVideoElement) {
-  const frameWidth = video.videoWidth;
-  const frameHeight = Math.floor(video.videoHeight / 2);
-  if (!frameWidth || !frameHeight || typeof document === 'undefined') return null;
+// The boss videos are stacked: artwork on top, a grayscale alpha matte below.
+// Turning that into a transparent frame used to run a per-pixel JS loop over a
+// getImageData() readback every video frame (~262k pixels, 3 Math.pow each),
+// which stalled mid-range phones. Now a tiny WebGL shader does the same work on
+// the GPU. If WebGL is unavailable, a CPU path with a lookup table is used.
+const BOSS_MATTE_THRESHOLD = 48; // matte <= 48 is treated as transparent (H.264 residue)
+const BOSS_GAMMA_LIFT = 0.6;
 
+interface BossVideoGl {
+  canvas: HTMLCanvasElement;
+  gl: WebGLRenderingContext;
+  texture: WebGLTexture;
+  ownerId: BossId | null;
+  lastTime: number;
+}
+
+// undefined = not tried yet, null = WebGL unavailable (use the CPU path).
+let bossVideoGl: BossVideoGl | null | undefined;
+
+function createBossVideoGl(): BossVideoGl | null {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      // The frame is drawn into the 2D game canvas on later animation frames too.
+      preserveDrawingBuffer: true,
+    }) as WebGLRenderingContext | null;
+    if (!gl) return null;
+
+    const compile = (type: number, source: string) => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error('shader');
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) ?? 'shader');
+      return shader;
+    };
+    const program = gl.createProgram();
+    if (!program) return null;
+    gl.attachShader(program, compile(gl.VERTEX_SHADER, `
+      attribute vec2 p;
+      varying vec2 uv;
+      void main() {
+        uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+        gl_Position = vec4(p, 0.0, 1.0);
+      }`));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `
+      precision mediump float;
+      uniform sampler2D video;
+      varying vec2 uv;
+      void main() {
+        vec3 color = texture2D(video, vec2(uv.x, uv.y * 0.5)).rgb;
+        float matte = texture2D(video, vec2(uv.x, 0.5 + uv.y * 0.5)).r;
+        float alpha = step(${(BOSS_MATTE_THRESHOLD + 0.5).toFixed(1)} / 255.0, matte);
+        gl_FragColor = vec4(pow(color, vec3(${BOSS_GAMMA_LIFT.toFixed(2)})) * alpha, alpha);
+      }`));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const location = gl.getAttribLocation(program, 'p');
+    gl.enableVertexAttribArray(location);
+    gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+
+    const texture = gl.createTexture();
+    if (!texture) return null;
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1i(gl.getUniformLocation(program, 'video'), 0);
+    gl.clearColor(0, 0, 0, 0);
+
+    return { canvas, gl, texture, ownerId: null, lastTime: -1 };
+  } catch {
+    return null;
+  }
+}
+
+function getBossVideoFrameGl(config: BossConfig, video: HTMLVideoElement, frameWidth: number, frameHeight: number) {
+  if (bossVideoGl === undefined) bossVideoGl = createBossVideoGl();
+  const renderer = bossVideoGl;
+  if (!renderer) return null;
+  const { gl, canvas } = renderer;
+  if (gl.isContextLost()) {
+    bossVideoGl = null;
+    return null;
+  }
+
+  if (canvas.width !== frameWidth || canvas.height !== frameHeight) {
+    canvas.width = frameWidth;
+    canvas.height = frameHeight;
+    renderer.lastTime = -1;
+  }
+
+  if (renderer.ownerId !== config.id || Math.abs(renderer.lastTime - video.currentTime) > 0.0001) {
+    try {
+      gl.viewport(0, 0, frameWidth, frameHeight);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    } catch {
+      bossVideoGl = null;
+      return null;
+    }
+    renderer.ownerId = config.id;
+    renderer.lastTime = video.currentTime;
+  }
+
+  return { canvas, width: frameWidth, height: frameHeight };
+}
+
+interface BossVideoFrame {
+  canvas: HTMLCanvasElement;
+  context: CanvasRenderingContext2D;
+  lastTime: number;
+}
+
+const bossVideoFrameCache = new Map<BossId, BossVideoFrame>();
+let bossGammaLut: Uint8ClampedArray | null = null;
+
+function getBossVideoFrameCpu(config: BossConfig, video: HTMLVideoElement, frameWidth: number, frameHeight: number) {
   let frame = bossVideoFrameCache.get(config.id);
   if (!frame) {
     const canvas = document.createElement('canvas');
@@ -630,42 +762,46 @@ function getBossVideoFrame(config: BossConfig, video: HTMLVideoElement) {
     frame.lastTime = -1;
   }
 
+  if (!bossGammaLut) {
+    bossGammaLut = new Uint8ClampedArray(256);
+    for (let value = 0; value < 256; value++) {
+      bossGammaLut[value] = Math.round(255 * Math.pow(value / 255, BOSS_GAMMA_LIFT));
+    }
+  }
+  const lut = bossGammaLut;
+
   if (Math.abs(frame.lastTime - video.currentTime) > 0.0001) {
     frame.context.drawImage(video, 0, 0, frameWidth, video.videoHeight);
     const pixels = frame.context.getImageData(0, 0, frameWidth, video.videoHeight);
+    const data = pixels.data;
     const alphaOffset = frameWidth * frameHeight * 4;
     for (let index = 0; index < alphaOffset; index += 4) {
-      // Use the matte only to separate the black video backdrop from the boss.
-      // The boss itself stays fully opaque, preserving the rich original RGB
-      // values instead of letting a soft matte darken it over the game world.
-      const matte = pixels.data[alphaOffset + index];
-      // H.264 compression leaves faint low-level matte residue at the bottom edge.
-      // Treat it as transparent to prevent the thin dark line beneath every boss.
-      if (matte <= 48) {
-        pixels.data[index] = 0;
-        pixels.data[index + 1] = 0;
-        pixels.data[index + 2] = 0;
-        pixels.data[index + 3] = 0;
-        continue;
+      if (data[alphaOffset + index] <= BOSS_MATTE_THRESHOLD) {
+        data[index] = 0;
+        data[index + 1] = 0;
+        data[index + 2] = 0;
+        data[index + 3] = 0;
+      } else {
+        data[index] = lut[data[index]];
+        data[index + 1] = lut[data[index + 1]];
+        data[index + 2] = lut[data[index + 2]];
+        data[index + 3] = 255;
       }
-      // The H.264 source is authored on black. A gentle gamma lift restores
-      // the original perceived brightness on the underwater game background
-      // without shifting the boss palette or blowing out its highlights.
-      const lift = (channel: number) => Math.min(255, Math.round(255 * Math.pow(channel / 255, 0.60)));
-      pixels.data[index] = lift(pixels.data[index]);
-      pixels.data[index + 1] = lift(pixels.data[index + 1]);
-      pixels.data[index + 2] = lift(pixels.data[index + 2]);
-      pixels.data[index + 3] = 255;
     }
     frame.context.putImageData(pixels, 0, 0, 0, 0, frameWidth, frameHeight);
-    // The canvas temporarily holds the stacked alpha matte below the artwork.
-    // Clear it after extracting the top frame so browser interpolation cannot leak
-    // its seam as a thin line beneath the rendered boss.
     frame.context.clearRect(0, frameHeight, frameWidth, video.videoHeight - frameHeight);
     frame.lastTime = video.currentTime;
   }
 
   return { canvas: frame.canvas, width: frameWidth, height: frameHeight };
+}
+
+function getBossVideoFrame(config: BossConfig, video: HTMLVideoElement) {
+  const frameWidth = video.videoWidth;
+  const frameHeight = Math.floor(video.videoHeight / 2);
+  if (!frameWidth || !frameHeight || typeof document === 'undefined') return null;
+  return getBossVideoFrameGl(config, video, frameWidth, frameHeight)
+    ?? getBossVideoFrameCpu(config, video, frameWidth, frameHeight);
 }
 
 function bossEncounterScale(state: EngineState) {
@@ -695,6 +831,7 @@ function getWaterTexture() {
 }
 
 function drawWaterTexture(ctx: CanvasRenderingContext2D, state: EngineState) {
+  if (lowQualityRendering) return;
   const texture = getWaterTexture();
   if (!texture?.complete || !texture.naturalWidth) return;
 
@@ -2007,7 +2144,7 @@ function drawObstacle(ctx: CanvasRenderingContext2D, obs: Obstacle, height: numb
   if (theme.id === 'temple') {
     ctx.save();
     ctx.shadowColor = theme.accent;
-    ctx.shadowBlur = 12;
+    ctx.shadowBlur = (12) * glowScale;
   }
 
   // Draw TOP Pillar with nice rounded cap
@@ -2067,7 +2204,7 @@ function drawFishPowerUpIndicators(ctx: CanvasRenderingContext2D, state: EngineS
     const magPulse = (Math.sin(state.timeMs * 0.009) + 1) / 2;
     ctx.save();
     ctx.shadowColor = isFever ? '#e040fb' : '#ff6d00';
-    ctx.shadowBlur = isFever ? 44 : 32 + magPulse * 14;
+    ctx.shadowBlur = (isFever ? 44 : 32 + magPulse * 14) * glowScale;
     ctx.globalAlpha = 0.4 + magPulse * 0.25;
     ctx.beginPath();
     ctx.arc(0, 0, r * (isFever ? 1.85 : 1.45), 0, Math.PI * 2);
@@ -2082,7 +2219,7 @@ function drawFishPowerUpIndicators(ctx: CanvasRenderingContext2D, state: EngineS
     ctx.save();
     ctx.globalAlpha = 0.45 + rushPulse * 0.25;
     ctx.shadowColor = '#ffd54f';
-    ctx.shadowBlur = 14 + rushPulse * 10;
+    ctx.shadowBlur = (14 + rushPulse * 10) * glowScale;
     ctx.strokeStyle = '#fff3a6';
     ctx.lineWidth = 1.8;
     ctx.setLineDash([3, 4]);
@@ -2150,7 +2287,7 @@ function drawFish(ctx: CanvasRenderingContext2D, state: EngineState, fishX: numb
     }
     ctx.save();
     ctx.shadowColor = isFever ? '#e040fb' : glow;
-    ctx.shadowBlur = isFever ? 32 : id === 'legendary' ? 30 : id === 'diamond' ? 24 : 16;
+    ctx.shadowBlur = (isFever ? 32 : id === 'legendary' ? 30 : id === 'diamond' ? 24 : 16) * glowScale;
 
     // Tiny bubble and sparkle wake: visual only, kept behind the fish so it
     // never obscures obstacles or changes collision behaviour.
@@ -2364,7 +2501,7 @@ function drawFish(ctx: CanvasRenderingContext2D, state: EngineState, fishX: numb
     const magPulse = (Math.sin(state.timeMs * 0.009) + 1) / 2;
     ctx.save();
     ctx.shadowColor = isFever ? '#e040fb' : '#ff6d00';
-    ctx.shadowBlur = isFever ? 44 : 32 + magPulse * 14;
+    ctx.shadowBlur = (isFever ? 44 : 32 + magPulse * 14) * glowScale;
     ctx.globalAlpha = 0.4 + magPulse * 0.25;
     ctx.beginPath();
     ctx.arc(0, 0, r * (isFever ? 1.85 : 1.45), 0, Math.PI * 2);
@@ -2379,7 +2516,7 @@ function drawFish(ctx: CanvasRenderingContext2D, state: EngineState, fishX: numb
     ctx.save();
     ctx.globalAlpha = 0.45 + rushPulse * 0.25;
     ctx.shadowColor = '#ffd54f';
-    ctx.shadowBlur = 14 + rushPulse * 10;
+    ctx.shadowBlur = (14 + rushPulse * 10) * glowScale;
     ctx.strokeStyle = '#fff3a6';
     ctx.lineWidth = 1.8;
     ctx.setLineDash([3, 4]);
@@ -2421,7 +2558,7 @@ function drawShark(ctx: CanvasRenderingContext2D, shark: PredatorShark, timeMs: 
   }
   const tailSway = Math.sin(timeMs * 0.014 + shark.bobPhase) * 0.17;
   ctx.shadowColor = '#d32f2f';
-  ctx.shadowBlur = 15 + pulse * 6;
+  ctx.shadowBlur = (15 + pulse * 6) * glowScale;
 
   // Shark Body
   const sharkBodyGrad = ctx.createLinearGradient(-shark.width / 2, 0, shark.width / 2, 0);
@@ -2569,7 +2706,7 @@ function drawBossEncounter(ctx: CanvasRenderingContext2D, state: EngineState) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.shadowColor = config.accent;
-    ctx.shadowBlur = 14;
+    ctx.shadowBlur = (14) * glowScale;
     ctx.font = '900 34px system-ui, sans-serif';
     ctx.fillStyle = '#fff2ff';
     ctx.fillText('⚠', state.width * 0.5, state.height * 0.39);
@@ -2624,7 +2761,7 @@ function drawBossEncounter(ctx: CanvasRenderingContext2D, state: EngineState) {
   const travelAlpha = boss.phase === 'retreating' ? Math.max(0.34, 1 - retreatProgress * 0.58) : 1;
   ctx.globalAlpha = travelAlpha;
   ctx.shadowColor = config.secondaryAccent;
-  ctx.shadowBlur = 16 * pulse;
+  ctx.shadowBlur = (16 * pulse) * glowScale;
   const videoFrame = videoReady && bossVideo ? getBossVideoFrame(config, bossVideo) : null;
   if (videoFrame) {
     const animationSize = boss.width * 1.36 * (config.artScale ?? 1);
@@ -2676,7 +2813,7 @@ function drawBossEncounter(ctx: CanvasRenderingContext2D, state: EngineState) {
   ctx.font = '800 10px system-ui, sans-serif';
   ctx.fillStyle = '#eaffff';
   ctx.shadowColor = '#21002e';
-  ctx.shadowBlur = 5;
+  ctx.shadowBlur = (5) * glowScale;
   ctx.fillText(translate(config.nameKey), boss.x, boss.y - boss.height * 0.64);
   if (boss.phase === 'battle') {
     const barWidth = Math.min(96, boss.width * 0.72);
@@ -2748,7 +2885,7 @@ function drawSeaMine(ctx: CanvasRenderingContext2D, mine: SeaMine, timeMs: numbe
     return;
   }
   ctx.shadowColor = '#ff8f00';
-  ctx.shadowBlur = 10 + glowAmount * 12;
+  ctx.shadowBlur = (10 + glowAmount * 12) * glowScale;
 
   // Compact amber sonar ring communicates danger without expanding the hitbox.
   ctx.save();
@@ -2823,7 +2960,7 @@ function drawJellyfish(ctx: CanvasRenderingContext2D, jelly: Jellyfish, timeMs: 
     return;
   }
   ctx.shadowColor = '#e040fb';
-  ctx.shadowBlur = 12 + pulse * 11;
+  ctx.shadowBlur = (12 + pulse * 11) * glowScale;
 
   // Soft outer aura makes a jellyfish visible against dense water without
   // widening its collision area.
@@ -2903,7 +3040,7 @@ function drawCoin(ctx: CanvasRenderingContext2D, coin: Coin, timeMs: number) {
   ctx.arc(0, 0, coin.bonus ? 12 : 9, 0, Math.PI * 2);
   ctx.fillStyle = coin.bonus ? '#ff9500' : '#ffd60a';
   ctx.shadowColor = coin.bonus ? '#ffb347' : '#fff275';
-  ctx.shadowBlur = 10;
+  ctx.shadowBlur = (10) * glowScale;
   ctx.fill();
   ctx.shadowBlur = 0;
   ctx.strokeStyle = '#a97400';
@@ -2932,7 +3069,7 @@ function drawGem(ctx: CanvasRenderingContext2D, gem: Gem, timeMs: number) {
   if (heartImage?.complete && heartImage.naturalWidth) {
     const size = 18;
     ctx.shadowColor = '#ff1744';
-    ctx.shadowBlur = 10;
+    ctx.shadowBlur = (10) * glowScale;
     ctx.drawImage(heartImage, -size, -size * 0.93, size * 2, size * 1.8);
     ctx.restore();
     return;
@@ -2940,7 +3077,7 @@ function drawGem(ctx: CanvasRenderingContext2D, gem: Gem, timeMs: number) {
 
   // Fallback while the vector asset is loading.
   ctx.shadowColor = '#ff1744';
-  ctx.shadowBlur = 12;
+  ctx.shadowBlur = (12) * glowScale;
 
   const size = 15; // Beautiful larger radius
 
@@ -3006,7 +3143,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
   if (pu.type === 'shield') {
     // Soft outer blue/cyan halo glow
     ctx.shadowColor = '#00e5ff';
-    ctx.shadowBlur = 15;
+    ctx.shadowBlur = (15) * glowScale;
 
     const r = 13; // shield base bounding radius
 
@@ -3055,7 +3192,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
   } else if (pu.type === 'magnet') {
     // Red horseshoe magnet with silver tips and animated magnetic waves
     ctx.shadowColor = '#ff1744';
-    ctx.shadowBlur = 15;
+    ctx.shadowBlur = (15) * glowScale;
 
     ctx.save();
     ctx.rotate(Math.PI * 0.15); // slightly tilted for dynamic cartoon feel
@@ -3140,7 +3277,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
     ctx.save();
     const starPulse = (Math.sin(timeMs * 0.015) + 1) / 2;
     ctx.shadowColor = '#ffd600';
-    ctx.shadowBlur = 15 + starPulse * 8;
+    ctx.shadowBlur = (15 + starPulse * 8) * glowScale;
 
     // sparkles
     const sparkleAngle = timeMs * 0.005;
@@ -3200,7 +3337,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
     ctx.save();
     const pulse = (Math.sin(timeMs * 0.008) + 1) / 2;
     ctx.shadowColor = '#00e5ff';
-    ctx.shadowBlur = 15 + pulse * 6;
+    ctx.shadowBlur = (15 + pulse * 6) * glowScale;
 
     const w = 11; // Plate width
     const h = 13; // Half-height
@@ -3321,7 +3458,7 @@ function drawBubbleBoostRing(ctx: CanvasRenderingContext2D, ring: BubbleBoostRin
   ctx.fill();
 
   ctx.shadowColor = '#00e5ff';
-  ctx.shadowBlur = 18 + pulse * 12;
+  ctx.shadowBlur = (18 + pulse * 12) * glowScale;
   ctx.strokeStyle = '#7df9ff';
   ctx.lineWidth = 4 + pulse * 1.4;
   ctx.beginPath();
@@ -3329,7 +3466,7 @@ function drawBubbleBoostRing(ctx: CanvasRenderingContext2D, ring: BubbleBoostRin
   ctx.stroke();
 
   ctx.shadowColor = '#ffd54f';
-  ctx.shadowBlur = 11 + pulse * 7;
+  ctx.shadowBlur = (11 + pulse * 7) * glowScale;
   ctx.strokeStyle = '#fff3a6';
   ctx.lineWidth = 1.8;
   ctx.setLineDash([5, 4]);
@@ -3374,7 +3511,7 @@ function drawTreasureChest(ctx: CanvasRenderingContext2D, chest: TreasureChest, 
 
   const pulse = (Math.sin(timeMs * 0.0028) + 1) / 2;
   ctx.shadowColor = '#ffb300';
-  ctx.shadowBlur = 12 + pulse * 6;
+  ctx.shadowBlur = (12 + pulse * 6) * glowScale;
 
   ctx.fillStyle = '#5d4037';
   ctx.fillRect(-chest.width / 2, -chest.height / 2 + 8, chest.width, chest.height - 8);
@@ -3422,7 +3559,7 @@ function drawFloatingText(ctx: CanvasRenderingContext2D, text: FloatingText, tim
   ctx.fillStyle = text.color;
   ctx.font = `bold ${text.size}px sans-serif`;
   ctx.shadowColor = 'rgba(0,0,0,0.5)';
-  ctx.shadowBlur = 3;
+  ctx.shadowBlur = (3) * glowScale;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text.text, text.x, currentY);
