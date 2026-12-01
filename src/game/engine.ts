@@ -435,6 +435,21 @@ function environmentForScore(score: number): EnvironmentTheme {
 }
 
 let waterTexture: HTMLImageElement | null = null;
+
+// Adaptive quality: when a device cannot hold a smooth frame rate, the game hook
+// switches this on. Canvas shadowBlur is the most expensive 2D effect on mobile
+// GPUs, so low quality turns glows off and skips the full-screen texture blend.
+let lowQualityRendering = false;
+let glowScale = 1;
+
+export function setLowQualityRendering(enabled: boolean) {
+  lowQualityRendering = enabled;
+  glowScale = enabled ? 0 : 1;
+}
+
+export function isLowQualityRendering() {
+  return lowQualityRendering;
+}
 let heartDropImage: HTMLImageElement | null = null;
 const playerFishSpriteSheetCache = new Map<SkinId, HTMLImageElement>();
 const bossVideoCache = new Map<BossId, HTMLVideoElement>();
@@ -810,6 +825,7 @@ function getWaterTexture() {
 }
 
 function drawWaterTexture(ctx: CanvasRenderingContext2D, state: EngineState) {
+  if (lowQualityRendering) return;
   const texture = getWaterTexture();
   if (!texture?.complete || !texture.naturalWidth) return;
 
@@ -2121,7 +2137,7 @@ function drawObstacle(ctx: CanvasRenderingContext2D, obs: Obstacle, height: numb
   if (theme.id === 'temple') {
     ctx.save();
     ctx.shadowColor = theme.accent;
-    ctx.shadowBlur = 12;
+    ctx.shadowBlur = (12) * glowScale;
   }
 
   // Draw TOP Pillar with nice rounded cap
@@ -2186,7 +2202,7 @@ function drawFishPowerUpIndicators(ctx: CanvasRenderingContext2D, state: EngineS
     ctx.fillStyle = isFever ? 'rgba(224, 64, 251, 0.18)' : 'rgba(255, 109, 0, 0.16)';
     ctx.fill();
     ctx.shadowColor = isFever ? '#e040fb' : '#ff6d00';
-    ctx.shadowBlur = isFever ? 8 : 6;
+    ctx.shadowBlur = (isFever ? 8 : 6) * glowScale;
     ctx.globalAlpha = 0.55 + magPulse * 0.25;
     ctx.beginPath();
     ctx.arc(0, 0, r * (isFever ? 1.85 : 1.45), 0, Math.PI * 2);
@@ -2201,7 +2217,7 @@ function drawFishPowerUpIndicators(ctx: CanvasRenderingContext2D, state: EngineS
     ctx.save();
     ctx.globalAlpha = 0.45 + rushPulse * 0.25;
     ctx.shadowColor = '#ffd54f';
-    ctx.shadowBlur = 6;
+    ctx.shadowBlur = (6) * glowScale;
     ctx.strokeStyle = '#fff3a6';
     ctx.lineWidth = 1.8;
     ctx.setLineDash([3, 4]);
@@ -2278,7 +2294,7 @@ function drawFish(ctx: CanvasRenderingContext2D, state: EngineState, fishX: numb
     ctx.restore();
 
     ctx.shadowColor = isFever ? '#e040fb' : glow;
-    ctx.shadowBlur = isFever ? 8 : 6;
+    ctx.shadowBlur = (isFever ? 8 : 6) * glowScale;
 
     // Tiny bubble and sparkle wake: visual only, kept behind the fish so it
     // never obscures obstacles or changes collision behaviour.
@@ -2492,7 +2508,7 @@ function drawFish(ctx: CanvasRenderingContext2D, state: EngineState, fishX: numb
     const magPulse = (Math.sin(state.timeMs * 0.009) + 1) / 2;
     ctx.save();
     ctx.shadowColor = isFever ? '#e040fb' : '#ff6d00';
-    ctx.shadowBlur = isFever ? 44 : 32 + magPulse * 14;
+    ctx.shadowBlur = (isFever ? 44 : 32 + magPulse * 14) * glowScale;
     ctx.globalAlpha = 0.4 + magPulse * 0.25;
     ctx.beginPath();
     ctx.arc(0, 0, r * (isFever ? 1.85 : 1.45), 0, Math.PI * 2);
@@ -2507,7 +2523,7 @@ function drawFish(ctx: CanvasRenderingContext2D, state: EngineState, fishX: numb
     ctx.save();
     ctx.globalAlpha = 0.45 + rushPulse * 0.25;
     ctx.shadowColor = '#ffd54f';
-    ctx.shadowBlur = 14 + rushPulse * 10;
+    ctx.shadowBlur = (14 + rushPulse * 10) * glowScale;
     ctx.strokeStyle = '#fff3a6';
     ctx.lineWidth = 1.8;
     ctx.setLineDash([3, 4]);
@@ -2549,7 +2565,7 @@ function drawShark(ctx: CanvasRenderingContext2D, shark: PredatorShark, timeMs: 
   }
   const tailSway = Math.sin(timeMs * 0.014 + shark.bobPhase) * 0.17;
   ctx.shadowColor = '#d32f2f';
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = (4) * glowScale;
 
   // Shark Body
   const sharkBodyGrad = ctx.createLinearGradient(-shark.width / 2, 0, shark.width / 2, 0);
@@ -2696,7 +2712,7 @@ function drawBossEncounter(ctx: CanvasRenderingContext2D, state: EngineState) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.shadowColor = config.accent;
-    ctx.shadowBlur = 14;
+    ctx.shadowBlur = (14) * glowScale;
     ctx.font = '900 34px system-ui, sans-serif';
     ctx.fillStyle = '#fff2ff';
     ctx.fillText('⚠', state.width * 0.5, state.height * 0.39);
@@ -2803,7 +2819,7 @@ function drawBossEncounter(ctx: CanvasRenderingContext2D, state: EngineState) {
   ctx.font = '800 10px system-ui, sans-serif';
   ctx.fillStyle = '#eaffff';
   ctx.shadowColor = '#21002e';
-  ctx.shadowBlur = 5;
+  ctx.shadowBlur = (5) * glowScale;
   ctx.fillText(translate(config.nameKey), boss.x, boss.y - boss.height * 0.64);
   if (boss.phase === 'battle') {
     const barWidth = Math.min(96, boss.width * 0.72);
@@ -2875,7 +2891,7 @@ function drawSeaMine(ctx: CanvasRenderingContext2D, mine: SeaMine, timeMs: numbe
     return;
   }
   ctx.shadowColor = '#ff8f00';
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = (4) * glowScale;
 
   // Compact amber sonar ring communicates danger without expanding the hitbox.
   ctx.save();
@@ -2950,7 +2966,7 @@ function drawJellyfish(ctx: CanvasRenderingContext2D, jelly: Jellyfish, timeMs: 
     return;
   }
   ctx.shadowColor = '#e040fb';
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = (4) * glowScale;
 
   // Soft outer aura makes a jellyfish visible against dense water without
   // widening its collision area.
@@ -3062,7 +3078,7 @@ function drawGem(ctx: CanvasRenderingContext2D, gem: Gem, timeMs: number) {
   if (heartImage?.complete && heartImage.naturalWidth) {
     const size = 18;
     ctx.shadowColor = '#ff1744';
-    ctx.shadowBlur = 4;
+    ctx.shadowBlur = (4) * glowScale;
     ctx.drawImage(heartImage, -size, -size * 0.93, size * 2, size * 1.8);
     ctx.restore();
     return;
@@ -3070,7 +3086,7 @@ function drawGem(ctx: CanvasRenderingContext2D, gem: Gem, timeMs: number) {
 
   // Fallback while the vector asset is loading.
   ctx.shadowColor = '#ff1744';
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = (4) * glowScale;
 
   const size = 15; // Beautiful larger radius
 
@@ -3136,7 +3152,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
   if (pu.type === 'shield') {
     // Soft outer blue/cyan halo glow
     ctx.shadowColor = '#00e5ff';
-    ctx.shadowBlur = 5;
+    ctx.shadowBlur = (5) * glowScale;
 
     const r = 13; // shield base bounding radius
 
@@ -3185,7 +3201,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
   } else if (pu.type === 'magnet') {
     // Red horseshoe magnet with silver tips and animated magnetic waves
     ctx.shadowColor = '#ff1744';
-    ctx.shadowBlur = 5;
+    ctx.shadowBlur = (5) * glowScale;
 
     ctx.save();
     ctx.rotate(Math.PI * 0.15); // slightly tilted for dynamic cartoon feel
@@ -3269,7 +3285,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
     // 3D yellow/gold lightning bolt with sparkles
     ctx.save();
     ctx.shadowColor = '#ffd600';
-    ctx.shadowBlur = 6;
+    ctx.shadowBlur = (6) * glowScale;
 
     // sparkles
     const sparkleAngle = timeMs * 0.005;
@@ -3328,7 +3344,7 @@ function drawPowerUp(ctx: CanvasRenderingContext2D, pu: PowerUp, timeMs: number)
     // Hourglass with golden frames and cyan sand
     ctx.save();
     ctx.shadowColor = '#00e5ff';
-    ctx.shadowBlur = 5;
+    ctx.shadowBlur = (5) * glowScale;
 
     const w = 11; // Plate width
     const h = 13; // Half-height
@@ -3449,7 +3465,7 @@ function drawBubbleBoostRing(ctx: CanvasRenderingContext2D, ring: BubbleBoostRin
   ctx.fill();
 
   ctx.shadowColor = '#00e5ff';
-  ctx.shadowBlur = 6;
+  ctx.shadowBlur = (6) * glowScale;
   ctx.strokeStyle = '#7df9ff';
   ctx.lineWidth = 3.5;
   ctx.beginPath();
@@ -3457,7 +3473,7 @@ function drawBubbleBoostRing(ctx: CanvasRenderingContext2D, ring: BubbleBoostRin
   ctx.stroke();
 
   ctx.shadowColor = '#ffd54f';
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = (4) * glowScale;
   ctx.strokeStyle = '#fff3a6';
   ctx.lineWidth = 1.8;
   ctx.setLineDash([5, 4]);
@@ -3501,7 +3517,7 @@ function drawTreasureChest(ctx: CanvasRenderingContext2D, chest: TreasureChest, 
   ctx.translate(chest.x + chest.width / 2, chest.y + chest.height / 2 + wobble);
 
   ctx.shadowColor = '#ffb300';
-  ctx.shadowBlur = 6;
+  ctx.shadowBlur = (6) * glowScale;
 
   ctx.fillStyle = '#5d4037';
   ctx.fillRect(-chest.width / 2, -chest.height / 2 + 8, chest.width, chest.height - 8);
@@ -3549,7 +3565,7 @@ function drawFloatingText(ctx: CanvasRenderingContext2D, text: FloatingText, tim
   ctx.fillStyle = text.color;
   ctx.font = `bold ${text.size}px sans-serif`;
   ctx.shadowColor = 'rgba(0,0,0,0.5)';
-  ctx.shadowBlur = 3;
+  ctx.shadowBlur = (3) * glowScale;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text.text, text.x, currentY);

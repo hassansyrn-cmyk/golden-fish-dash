@@ -18,11 +18,23 @@ import {
 import {
   FISH_X_RATIO,
   createEngine,
+  isLowQualityRendering,
+  setLowQualityRendering,
   jump as jumpEngine,
   renderEngine,
   stepEngine,
 } from './engine';
-import type { EngineState } from './engine';
+import type { EngineCallbacks, EngineState } from './engine';
+
+// Longest real gap we simulate in one frame (≈ down to 10 fps at full speed).
+const MAX_FRAME_MS = 100;
+// Engine constants are tuned per 60 fps frame; never step more than that at once.
+const SUBSTEP_MS = 1000 / 60;
+const MAX_SUBSTEPS = 6;
+// Average frame time (ms) above which we switch to low-quality rendering (~40 fps).
+const SLOW_FRAME_MS = 25;
+// Frames to observe before deciding, so a single hitch does not downgrade quality.
+const QUALITY_SAMPLE_FRAMES = 90;
 import type { SkinId } from './types';
 import { audioManager } from './managers/AudioManager';
 
@@ -100,7 +112,9 @@ function safeVibrate(pattern: number | number[], enabled: boolean) {
 
 function sizeCanvasForDisplay(canvas: HTMLCanvasElement, width: number, height: number) {
   // Cap devicePixelRatio at 1.5 to maintain retina clarity while cutting GPU fillrate and memory bandwidth by ~45%
-  const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+  // Slow devices render at a lower internal resolution (barely visible in motion).
+  const maxRatio = isLowQualityRendering() ? 1.25 : 1.5;
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, maxRatio);
   canvas.width = Math.round(width * pixelRatio);
   canvas.height = Math.round(height * pixelRatio);
 
@@ -261,24 +275,42 @@ export function useGameEngine({ canvasRef, active, paused, skin, onGameOver }: U
 
     let mounted = true;
     lastTimeRef.current = performance.now();
+    // Reading settings parses localStorage JSON; refresh it at most once per second
+    // (and whenever the game is paused, where the settings screen can change it).
+    let settings = getSettings();
+    let settingsReadAt = lastTimeRef.current;
+    let averageFrameMs = SUBSTEP_MS;
+    let sampledFrames = 0;
 
     const loop = (now: number) => {
       if (!mounted) return;
 
-      const dt = Math.min(48, now - lastTimeRef.current);
+      // Real elapsed time. Only clamp long gaps (app backgrounded, GC hitch) so a
+      // slow device keeps real-time game speed instead of running in slow motion.
+      const frameMs = Math.max(0, Math.min(MAX_FRAME_MS, now - lastTimeRef.current));
       lastTimeRef.current = now;
 
       const state = stateRef.current;
       const canvas = canvasRef.current;
 
-      if (state && canvas) {
-        if (!pausedRef.current && state.running) {
-          const settings = getSettings();
+      if (pausedRef.current || now - settingsReadAt >= 1000) {
+        settings = getSettings();
+        settingsReadAt = now;
+      }
 
-          stepEngine(
-            state,
-            dt,
-            {
+      if (state && canvas) {
+        if (!pausedRef.current && state.running && frameMs > 0) {
+          if (!isLowQualityRendering()) {
+            averageFrameMs += (frameMs - averageFrameMs) * 0.05;
+            sampledFrames += 1;
+            if (sampledFrames >= QUALITY_SAMPLE_FRAMES && averageFrameMs > SLOW_FRAME_MS) {
+              setLowQualityRendering(true);
+              const parent = canvas.parentElement;
+              sizeCanvasForDisplay(canvas, parent?.clientWidth ?? state.width, parent?.clientHeight ?? state.height);
+            }
+          }
+
+          const callbacks: EngineCallbacks = {
               onScore: (newScore) => {
                 setScore(newScore);
 
@@ -507,9 +539,16 @@ export function useGameEngine({ canvasRef, active, paused, skin, onGameOver }: U
                 }
                 return unlockedNow;
               },
-            },
-            { vibration: settings.vibration },
-          );
+          };
+
+          // Split the real frame time into equal sub-steps of at most ~16.7 ms. The
+          // engine was tuned for 60 fps steps, so physics and collisions behave the
+          // same on a 20 fps phone as on a 60/120 Hz phone, just drawn less often.
+          const steps = Math.min(MAX_SUBSTEPS, Math.ceil(frameMs / SUBSTEP_MS));
+          const stepMs = frameMs / steps;
+          for (let i = 0; i < steps && state.running; i++) {
+            stepEngine(state, stepMs, callbacks, { vibration: settings.vibration });
+          }
 
           if (now - lastHudRefreshRef.current >= 100) {
             lastHudRefreshRef.current = now;
